@@ -1,0 +1,33 @@
+2026-03-19 11:03:05 [INFO] WhisperWorker - Hilo de transcripcion manual iniciado.
+2026-03-19 11:03:05 [INFO] MainThread - Aplicacion iniciada.
+2026-03-19 11:03:05 [INFO] MainThread - Directorio de audios: C:\proyectos\audio_transcript\audios
+2026-03-19 11:03:05 [INFO] MainThread - Directorio de transcripciones: C:\proyectos\audio_transcript\transcripciones
+2026-03-19 11:03:05 [INFO] AudioRecorder - Hilo de grabacion iniciado.
+2026-03-19 11:03:05 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:05 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:10 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:12 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:17 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:17 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:22 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:22 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:27 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:27 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:32 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:32 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:37 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:37 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:42 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:42 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:47 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:47 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:52 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:52 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:03:57 [INFO] AudioRecorder - Usando captura de audio del sistema con WASAPI loopback en 'Altavoces (Synaptics HD Audio)'.
+2026-03-19 11:03:57 [ERROR] AudioRecorder - Fallo en la grabacion de audio: WasapiSettings.__init__() got an unexpected keyword argument 'loopback'. Reintentando en 5.0 segundos.
+2026-03-19 11:04:01 [INFO] MainThread - Senal 2 recibida. Iniciando cierre ordenado.
+2026-03-19 11:04:01 [INFO] MainThread - Solicitando detencion de los componentes.
+2026-03-19 11:04:01 [INFO] AudioRecorder - Hilo de grabacion detenido.
+2026-03-19 11:04:02 [INFO] WhisperWorker - Hilo de transcripcion manual detenido.
+2026-03-19 11:04:06 [INFO] MainThread - Senal 2 recibida. Iniciando cierre ordenado.
+2026-03-19 11:04:09 [INFO] MainThread - Senal 2 recibida. Iniciando cierre ordenado.
