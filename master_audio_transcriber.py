@@ -1,4 +1,6 @@
-﻿import logging
+﻿
+import gc
+import logging
 import os
 import queue
 import signal
@@ -6,16 +8,18 @@ import threading
 import time
 import uuid
 import wave
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
 import numpy as np
 import sounddevice as sd
 import whisper
+from werkzeug.utils import secure_filename
 
 
 SAMPLE_RATE = 16000
@@ -24,6 +28,7 @@ AUDIO_DIR = "./audios"
 PROCESSED_DIR = "./processed"
 LOG_FILE = "./logs/app.log"
 MODEL_SIZE = "base"
+AUTO_TRANSCRIBE_ON_STOP = True
 
 CHANNELS = 1
 SAMPLE_WIDTH_BYTES = 2
@@ -36,6 +41,8 @@ AVAILABLE_MODELS = ("tiny", "base", "small", "medium")
 JOB_QUEUE_TIMEOUT = 1.0
 MAX_RESULT_PREVIEW = 50000
 STATUS_POLL_INTERVAL = 1.5
+MAX_MODELS = 2
+MAX_JOBS = 100
 
 
 @dataclass(frozen=True)
@@ -49,7 +56,8 @@ class AppPaths:
 @dataclass
 class TranscriptionJob:
     job_id: str
-    filename: str
+    job_type: str
+    target: str
     model_name: str
     overwrite: bool = False
     estado: str = "pendiente"
@@ -63,7 +71,8 @@ class TranscriptionJob:
     def to_dict(self) -> Dict[str, str]:
         return {
             "job_id": self.job_id,
-            "filename": self.filename,
+            "job_type": self.job_type,
+            "target": self.target,
             "model_name": self.model_name,
             "overwrite": self.overwrite,
             "estado": self.estado,
@@ -77,11 +86,11 @@ class TranscriptionJob:
 
 
 class ModelCache:
-    """Mantiene modelos Whisper en memoria para reutilizarlos entre solicitudes."""
+    """Mantiene un cache acotado de modelos Whisper en memoria."""
 
     def __init__(self, logger: logging.Logger) -> None:
         self.logger = logger
-        self._models: Dict[str, object] = {}
+        self._models: "OrderedDict[str, object]" = OrderedDict()
         self._lock = threading.Lock()
 
     def get_model(self, model_name: str):
@@ -94,6 +103,12 @@ class ModelCache:
                 self.logger.info("Reutilizando modelo Whisper '%s' desde cache.", model_name)
                 return model
 
+            if len(self._models) >= MAX_MODELS:
+                old_name, old_model = self._models.popitem(last=False)
+                self.logger.info("Liberando modelo Whisper '%s' para respetar el limite de cache.", old_name)
+                del old_model
+                gc.collect()
+
             self.logger.info("Cargando modelo Whisper '%s'.", model_name)
             model = whisper.load_model(model_name)
             self._models[model_name] = model
@@ -102,25 +117,27 @@ class ModelCache:
 
 
 class AudioRecorder(threading.Thread):
-    """Graba audio continuo en fragmentos WAV y deja los archivos en ./audios."""
+    """Graba audio continuo en fragmentos WAV dentro de una carpeta de sesion."""
 
     def __init__(
         self,
         logger: logging.Logger,
-        paths: AppPaths,
         shutdown_event: threading.Event,
         stop_recording_event: threading.Event,
+        session_name: str,
+        session_dir: Path,
         status_callback,
     ) -> None:
         super().__init__(name="AudioRecorder", daemon=True)
         self.logger = logger
-        self.paths = paths
         self.shutdown_event = shutdown_event
         self.stop_recording_event = stop_recording_event
+        self.session_name = session_name
+        self.session_dir = session_dir
         self.status_callback = status_callback
 
     def run(self) -> None:
-        self.logger.info("Hilo de grabacion iniciado.")
+        self.logger.info("Hilo de grabacion iniciado para la sesion '%s'.", self.session_name)
         try:
             while not self.shutdown_event.is_set() and not self.stop_recording_event.is_set():
                 try:
@@ -135,8 +152,8 @@ class AudioRecorder(threading.Thread):
                     if self._wait_with_interrupt(RECORDER_RETRY_DELAY):
                         break
         finally:
-            self.status_callback(recording=False, current_file="")
-            self.logger.info("Hilo de grabacion detenido.")
+            self.status_callback(recording=False, current_file="", current_session="")
+            self.logger.info("Hilo de grabacion detenido para la sesion '%s'.", self.session_name)
 
     def _select_input_device(self) -> dict:
         try:
@@ -197,11 +214,16 @@ class AudioRecorder(threading.Thread):
         frames_needed = int(SAMPLE_RATE * CHUNK_DURATION)
         start_time = datetime.now()
         final_name = f"{start_time.strftime('%Y%m%d_%H%M%S')}.wav"
-        temp_path = self.paths.audio_dir / f"{final_name}{TEMP_EXTENSION}"
-        final_path = self.paths.audio_dir / final_name
+        temp_path = self.session_dir / f"{final_name}{TEMP_EXTENSION}"
+        final_path = self.session_dir / final_name
+        relative_path = Path(self.session_name) / final_name
 
-        self.status_callback(recording=True, current_file=final_name)
-        self.logger.info("Iniciando nueva grabacion: %s", final_name)
+        self.status_callback(
+            recording=True,
+            current_file=str(relative_path).replace("\\", "/"),
+            current_session=self.session_name,
+        )
+        self.logger.info("Iniciando nueva grabacion: %s", relative_path)
 
         recorded_frames = []
         lock = threading.Lock()
@@ -227,7 +249,7 @@ class AudioRecorder(threading.Thread):
                     audio = np.empty((0, CHANNELS), dtype=np.int16)
 
             if audio.size == 0:
-                self.logger.warning("El fragmento %s no contiene audio util. Se descarta.", final_name)
+                self.logger.warning("El fragmento %s no contiene audio util. Se descarta.", relative_path)
                 return
 
             audio = audio[:frames_needed]
@@ -237,9 +259,9 @@ class AudioRecorder(threading.Thread):
             self.logger.info("Archivo de audio guardado correctamente: %s", final_path)
         except Exception as exc:
             self._safe_remove(temp_path)
-            raise RuntimeError(f"No se pudo completar la grabacion del fragmento {final_name}: {exc}") from exc
+            raise RuntimeError(f"No se pudo completar la grabacion del fragmento {relative_path}: {exc}") from exc
         finally:
-            self.status_callback(recording=True, current_file="")
+            self.status_callback(recording=True, current_file="", current_session=self.session_name)
             if stream is not None:
                 try:
                     stream.close()
@@ -276,15 +298,17 @@ class AudioRecorder(threading.Thread):
 class RecordingController:
     """Controla el ciclo de vida del grabador de forma segura para varios hilos."""
 
-    def __init__(self, logger: logging.Logger, paths: AppPaths, shutdown_event: threading.Event) -> None:
+    def __init__(self, logger: logging.Logger, paths: AppPaths, shutdown_event: threading.Event, on_session_stopped=None) -> None:
         self.logger = logger
         self.paths = paths
         self.shutdown_event = shutdown_event
+        self.on_session_stopped = on_session_stopped
         self._lock = threading.Lock()
         self._stop_recording_event = threading.Event()
         self._recorder: Optional[AudioRecorder] = None
         self._recording = False
         self._current_file = ""
+        self._current_session = ""
 
     def start_recording(self) -> Dict[str, str]:
         with self._lock:
@@ -295,31 +319,40 @@ class RecordingController:
                     "mensaje": "La grabacion ya estaba activa.",
                     "recording": True,
                     "current_file": self._current_file,
+                    "current_session": self._current_session,
                 }
+
+            session_name = datetime.now().strftime("session_%Y_%m_%d_%H_%M_%S")
+            session_dir = self.paths.audio_dir / session_name
+            session_dir.mkdir(parents=True, exist_ok=True)
 
             self._stop_recording_event = threading.Event()
             recorder = AudioRecorder(
                 self.logger,
-                self.paths,
                 self.shutdown_event,
                 self._stop_recording_event,
+                session_name,
+                session_dir,
                 self._update_status,
             )
             self._recorder = recorder
             self._recording = True
             self._current_file = ""
+            self._current_session = session_name
             try:
                 recorder.start()
-                self.logger.info("Solicitud de inicio de grabacion aceptada.")
+                self.logger.info("Solicitud de inicio de grabacion aceptada para la sesion '%s'.", session_name)
                 return {
                     "ok": True,
-                    "mensaje": "Grabacion iniciada.",
+                    "mensaje": f"Grabacion iniciada en la sesion '{session_name}'.",
                     "recording": True,
                     "current_file": self._current_file,
+                    "current_session": self._current_session,
                 }
             except Exception as exc:
                 self._recording = False
                 self._recorder = None
+                self._current_session = ""
                 self.logger.error("No se pudo iniciar la grabacion: %s", exc)
                 raise RuntimeError(f"No se pudo iniciar la grabacion: {exc}") from exc
 
@@ -332,16 +365,17 @@ class RecordingController:
                     "mensaje": "La grabacion ya estaba detenida.",
                     "recording": False,
                     "current_file": self._current_file,
+                    "current_session": self._current_session,
                 }
 
             self._stop_recording_event.set()
-            current_file = self._current_file
-            self.logger.info("Solicitud de detencion de grabacion recibida.")
+            self.logger.info("Solicitud de detencion de grabacion recibida para la sesion '%s'.", self._current_session)
             return {
                 "ok": True,
                 "mensaje": "La grabacion se detendra al cerrar el fragmento actual.",
                 "recording": True,
-                "current_file": current_file,
+                "current_file": self._current_file,
+                "current_session": self._current_session,
             }
 
     def shutdown(self) -> None:
@@ -357,40 +391,53 @@ class RecordingController:
             return {
                 "recording": self._recording,
                 "current_file": self._current_file,
+                "current_session": self._current_session,
                 "estado": "grabando" if self._recording else "detenido",
             }
 
-    def _update_status(self, recording: bool, current_file: str) -> None:
+    def _update_status(self, recording: bool, current_file: str, current_session: str) -> None:
+        session_to_finalize = None
         with self._lock:
+            previous_session = self._current_session
             self._recording = recording
             self._current_file = current_file
+            self._current_session = current_session
             if not recording:
                 self._recorder = None
+                session_to_finalize = previous_session
+
+        if not recording and session_to_finalize and self.on_session_stopped is not None:
+            try:
+                self.on_session_stopped(session_to_finalize)
+            except Exception as exc:
+                self.logger.error("No se pudo ejecutar la accion post-grabacion para '%s': %s", session_to_finalize, exc)
 
     def _cleanup_finished_thread_locked(self) -> None:
         if self._recorder is not None and not self._recorder.is_alive():
             self._recorder = None
             self._recording = False
             self._current_file = ""
+            self._current_session = ""
 
 
 class ManualTranscriptionService:
-    """Gestiona trabajos manuales de transcripcion sin bloquear el servidor web."""
+    """Gestiona trabajos de transcripcion y fusion sin bloquear el servidor web."""
 
     def __init__(self, logger: logging.Logger, paths: AppPaths, shutdown_event: threading.Event) -> None:
         self.logger = logger
         self.paths = paths
         self.shutdown_event = shutdown_event
         self.model_cache = ModelCache(logger)
-        self.jobs: Dict[str, TranscriptionJob] = {}
+        self.jobs: "OrderedDict[str, TranscriptionJob]" = OrderedDict()
         self.jobs_lock = threading.Lock()
         self.queue: "queue.Queue[str]" = queue.Queue()
         self.worker = threading.Thread(target=self._worker_loop, name="WhisperWorker", daemon=True)
         self.worker.start()
 
     def create_job(self, filename: str, model_name: str, overwrite: bool = False) -> TranscriptionJob:
-        audio_path = self.paths.audio_dir / filename
-        transcription_path = self._build_transcription_path(filename)
+        relative_path = self._normalize_audio_relative_path(filename)
+        audio_path = self._audio_abspath(relative_path)
+        transcription_path = self._build_transcription_path(relative_path)
 
         if not audio_path.exists() or not audio_path.is_file():
             raise FileNotFoundError("El archivo seleccionado no existe o ya no esta disponible.")
@@ -398,32 +445,63 @@ class ManualTranscriptionService:
         if model_name not in AVAILABLE_MODELS:
             raise ValueError("Modelo no valido.")
 
+        with self.jobs_lock:
+            if self._has_active_duplicate_locked("archivo", relative_path):
+                raise RuntimeError("Ya hay una transcripcion en curso para este archivo")
+
         if transcription_path.exists() and not overwrite:
             raise FileExistsError("Ya transcrito")
 
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        job = TranscriptionJob(
-            job_id=uuid.uuid4().hex,
-            filename=filename,
-            model_name=model_name,
-            overwrite=overwrite,
-            estado="pendiente",
-            mensaje="Trabajo en cola.",
-            creado_en=now,
-            actualizado_en=now,
-        )
+        job = self._create_job_locked("archivo", relative_path, model_name, overwrite, "Trabajo en cola.")
+        self.queue.put(job.job_id)
+        self.logger.info("[JOB %s] ENCOLADO - %s - modelo: %s", job.job_id, relative_path, model_name)
+        return job
+
+    def create_session_job(self, session_name: str, model_name: str, overwrite: bool = False) -> TranscriptionJob:
+        session_name = self._normalize_session_name(session_name)
+        session_dir = self._session_abspath(session_name)
+        if not session_dir.exists() or not session_dir.is_dir():
+            raise FileNotFoundError("La sesion seleccionada no existe.")
+
+        wav_files = self._list_session_audio_files(session_name)
+        if not wav_files:
+            raise FileNotFoundError("La sesion no contiene archivos WAV.")
 
         with self.jobs_lock:
-            self.jobs[job.job_id] = job
+            if self._has_active_duplicate_locked("sesion", session_name):
+                raise RuntimeError("Ya hay una transcripcion en curso para esta sesion")
 
+        job = self._create_job_locked("sesion", session_name, model_name, overwrite, "Trabajo de sesion en cola.")
         self.queue.put(job.job_id)
-        self.logger.info(
-            "Trabajo de transcripcion encolado. Archivo: %s, modelo: %s, sobrescribir: %s",
-            filename,
-            model_name,
-            overwrite,
-        )
+        self.logger.info("[JOB %s] ENCOLADO - sesion:%s - modelo: %s", job.job_id, session_name, model_name)
         return job
+
+    def create_jobs_for_all(self, model_name: str, overwrite: bool = False) -> Dict[str, int]:
+        if model_name not in AVAILABLE_MODELS:
+            raise ValueError("Modelo no valido.")
+
+        total_archivos = 0
+        ya_transcritos = 0
+        nuevos_encolados = 0
+
+        for path in sorted(self.paths.audio_dir.rglob("*.wav")):
+            total_archivos += 1
+            relative_path = path.relative_to(self.paths.audio_dir).as_posix()
+            transcription_path = self._build_transcription_path(relative_path)
+            with self.jobs_lock:
+                if self._has_active_duplicate_locked("archivo", relative_path):
+                    continue
+            if transcription_path.exists() and not overwrite:
+                ya_transcritos += 1
+                continue
+            self.create_job(relative_path, model_name, overwrite=overwrite)
+            nuevos_encolados += 1
+
+        return {
+            "total_archivos": total_archivos,
+            "ya_transcritos": ya_transcritos,
+            "nuevos_encolados": nuevos_encolados,
+        }
 
     def get_job(self, job_id: str) -> Optional[TranscriptionJob]:
         with self.jobs_lock:
@@ -455,26 +533,26 @@ class ManualTranscriptionService:
         if job is None:
             return
 
-        audio_path = self.paths.audio_dir / job.filename
-        output_path = self._build_transcription_path(job.filename)
+        if job.job_type == "archivo":
+            self._process_single_file_job(job)
+        elif job.job_type == "sesion":
+            self._process_session_job(job)
+        else:
+            self._update_job(job, estado="error", mensaje="Tipo de trabajo no soportado.")
 
+    def _process_single_file_job(self, job: TranscriptionJob) -> None:
+        audio_path = self._audio_abspath(job.target)
+        output_path = self._build_transcription_path(job.target)
         self._update_job(job, estado="procesando", mensaje="Procesando...")
-        self.logger.info("Iniciando transcripcion manual de '%s' con modelo '%s'.", job.filename, job.model_name)
+        self.logger.info("[JOB %s] INICIO - %s - modelo: %s", job.job_id, job.target, job.model_name)
 
         if not audio_path.exists():
             self._update_job(job, estado="error", mensaje="El archivo ya no existe.")
-            self.logger.error("No se pudo transcribir '%s' porque el archivo no existe.", job.filename)
+            self.logger.error("[JOB %s] ERROR: el archivo no existe - %s - modelo: %s", job.job_id, job.target, job.model_name)
             return
 
         try:
-            model = self.model_cache.get_model(job.model_name)
-            result = model.transcribe(
-                str(audio_path),
-                language="es",
-                fp16=False,
-                condition_on_previous_text=False,
-            )
-            text = (result.get("text") or "").strip()
+            text = self._transcribe_file(audio_path, job.model_name)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.write_text(text, encoding="utf-8")
             self._update_job(
@@ -482,22 +560,163 @@ class ManualTranscriptionService:
                 estado="completado",
                 mensaje="Transcripcion completada.",
                 resultado=text,
-                salida=str(output_path),
+                salida=output_path.relative_to(self.paths.transcriptions_dir).as_posix(),
             )
-            self.logger.info("Transcripcion completada. Archivo guardado en: %s", output_path)
+            self.logger.info("[JOB %s] FIN OK - %s - modelo: %s", job.job_id, job.target, job.model_name)
         except Exception as exc:
             self._update_job(job, estado="error", mensaje=f"Error de transcripcion: {exc}")
-            self.logger.error("Fallo transcribiendo '%s': %s", job.filename, exc)
+            self.logger.error("[JOB %s] ERROR: %s - %s - modelo: %s", job.job_id, exc, job.target, job.model_name)
+
+    def _process_session_job(self, job: TranscriptionJob) -> None:
+        session_name = self._normalize_session_name(job.target)
+        wav_files = self._list_session_audio_files(session_name)
+        if not wav_files:
+            self._update_job(job, estado="error", mensaje="La sesion no contiene archivos WAV.")
+            self.logger.error("[JOB %s] ERROR: sesion vacia - %s - modelo: %s", job.job_id, session_name, job.model_name)
+            return
+
+        self._update_job(job, estado="procesando", mensaje="Procesando sesion completa...")
+        self.logger.info("[JOB %s] INICIO - sesion:%s - modelo: %s", job.job_id, session_name, job.model_name)
+        merged_texts: List[str] = []
+        processed_count = 0
+
+        try:
+            for relative_audio in wav_files:
+                audio_path = self._audio_abspath(relative_audio)
+                single_txt_path = self._build_transcription_path(relative_audio)
+                if single_txt_path.exists() and not job.overwrite:
+                    text = single_txt_path.read_text(encoding="utf-8")
+                else:
+                    text = self._transcribe_file(audio_path, job.model_name)
+                    single_txt_path.parent.mkdir(parents=True, exist_ok=True)
+                    single_txt_path.write_text(text, encoding="utf-8")
+                timestamp = datetime.fromtimestamp(audio_path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                merged_texts.append(f"[{timestamp}]\n{text.strip()}\n")
+                processed_count += 1
+
+            session_output = self._build_session_transcription_path(session_name)
+            session_output.write_text("\n".join(merged_texts).strip() + "\n", encoding="utf-8")
+            merged_preview = "\n".join(merged_texts).strip()
+            self._update_job(
+                job,
+                estado="completado",
+                mensaje=f"Sesion transcrita correctamente. Fragmentos procesados: {processed_count}.",
+                resultado=merged_preview,
+                salida=session_output.relative_to(self.paths.transcriptions_dir).as_posix(),
+            )
+            self.logger.info("[JOB %s] FIN OK - sesion:%s - modelo: %s", job.job_id, session_name, job.model_name)
+        except Exception as exc:
+            self._update_job(job, estado="error", mensaje=f"Error de transcripcion de sesion: {exc}")
+            self.logger.error("[JOB %s] ERROR: %s - sesion:%s - modelo: %s", job.job_id, exc, session_name, job.model_name)
+
+    def _transcribe_file(self, audio_path: Path, model_name: str) -> str:
+        model = self.model_cache.get_model(model_name)
+        result = model.transcribe(
+            str(audio_path),
+            language="es",
+            fp16=False,
+            condition_on_previous_text=False,
+        )
+        return (result.get("text") or "").strip()
+
+    def _create_job_locked(self, job_type: str, target: str, model_name: str, overwrite: bool, message: str) -> TranscriptionJob:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        job = TranscriptionJob(
+            job_id=uuid.uuid4().hex,
+            job_type=job_type,
+            target=target,
+            model_name=model_name,
+            overwrite=overwrite,
+            estado="pendiente",
+            mensaje=message,
+            creado_en=now,
+            actualizado_en=now,
+        )
+        with self.jobs_lock:
+            self.jobs[job.job_id] = job
+            self._cleanup_jobs_locked()
+        return job
 
     def _update_job(self, job: TranscriptionJob, **changes) -> None:
         with self.jobs_lock:
             for key, value in changes.items():
                 setattr(job, key, value)
             job.actualizado_en = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._cleanup_jobs_locked()
+
+    def _cleanup_jobs_locked(self) -> None:
+        while len(self.jobs) > MAX_JOBS:
+            removable_id = None
+            for job_id, job in self.jobs.items():
+                if job.estado in {"completado", "error"}:
+                    removable_id = job_id
+                    break
+            if removable_id is None:
+                break
+            removed = self.jobs.pop(removable_id)
+            self.logger.info("Eliminando trabajo antiguo de memoria: %s (%s).", removed.job_id, removed.target)
+
+    def _has_active_duplicate_locked(self, job_type: str, target: str) -> bool:
+        for job in self.jobs.values():
+            if job.job_type == job_type and job.target == target and job.estado in {"pendiente", "procesando"}:
+                return True
+        return False
+
+    def _list_session_audio_files(self, session_name: str) -> List[str]:
+        session_dir = self._session_abspath(session_name)
+        files = [path for path in session_dir.glob("*.wav") if path.is_file()]
+        files.sort(key=lambda item: item.stat().st_mtime)
+        return [path.relative_to(self.paths.audio_dir).as_posix() for path in files]
+
+    def _audio_abspath(self, relative_audio_path: str) -> Path:
+        normalized = self._normalize_audio_relative_path(relative_audio_path)
+        path = (self.paths.audio_dir / normalized).resolve()
+        self._validate_inside_directory(path, self.paths.audio_dir, "Ruta de audio no valida.")
+        return path
+
+    def _session_abspath(self, session_name: str) -> Path:
+        normalized = self._normalize_session_name(session_name)
+        path = (self.paths.audio_dir / normalized).resolve()
+        self._validate_inside_directory(path, self.paths.audio_dir, "Sesion no valida.")
+        return path
+
+    def _normalize_audio_relative_path(self, value: str) -> str:
+        relative = Path(value.replace("\\", "/"))
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise ValueError("Ruta de audio no valida.")
+        sanitized_parts = []
+        for part in relative.parts:
+            secure_part = secure_filename(part)
+            if not secure_part or secure_part != part:
+                raise ValueError("Ruta de audio no valida.")
+            sanitized_parts.append(secure_part)
+        return Path(*sanitized_parts).as_posix()
+
+    def _normalize_session_name(self, value: str) -> str:
+        session = Path(value.replace("\\", "/"))
+        if session.is_absolute() or ".." in session.parts or len(session.parts) != 1:
+            raise ValueError("Sesion no valida.")
+        secure_part = secure_filename(session.name)
+        if not secure_part or secure_part != session.name:
+            raise ValueError("Sesion no valida.")
+        return secure_part
+
+    def _build_transcription_path(self, relative_audio_path: str) -> Path:
+        normalized = self._normalize_audio_relative_path(relative_audio_path)
+        path = (self.paths.transcriptions_dir / Path(normalized)).with_suffix(".txt").resolve()
+        self._validate_inside_directory(path, self.paths.transcriptions_dir, "Ruta de transcripcion no valida.")
+        return path
+
+    def _build_session_transcription_path(self, session_name: str) -> Path:
+        normalized = self._normalize_session_name(session_name)
+        path = (self.paths.transcriptions_dir / f"{normalized}.txt").resolve()
+        self._validate_inside_directory(path, self.paths.transcriptions_dir, "Ruta de transcripcion no valida.")
+        return path
 
     @staticmethod
-    def _build_transcription_path(filename: str) -> Path:
-        return (Path.cwd() / TRANSCRIPTIONS_DIR / f"{Path(filename).stem}.txt").resolve()
+    def _validate_inside_directory(path: Path, base_dir: Path, error_message: str) -> None:
+        if path != base_dir and base_dir not in path.parents:
+            raise ValueError(error_message)
 
 
 class Application:
@@ -514,8 +733,13 @@ class Application:
         self._ensure_directories()
         self.logger = self._setup_logging(self.paths.log_file)
         self.shutdown_event = threading.Event()
-        self.recording_controller = RecordingController(self.logger, self.paths, self.shutdown_event)
         self.transcriptions = ManualTranscriptionService(self.logger, self.paths, self.shutdown_event)
+        self.recording_controller = RecordingController(
+            self.logger,
+            self.paths,
+            self.shutdown_event,
+            on_session_stopped=self._handle_session_stopped,
+        )
         self.flask_app = self._create_flask_app()
 
     def _ensure_directories(self) -> None:
@@ -550,6 +774,19 @@ class Application:
         logger.addHandler(console_handler)
         return logger
 
+    def _handle_session_stopped(self, session_name: str) -> None:
+        if not AUTO_TRANSCRIBE_ON_STOP:
+            return
+        try:
+            self.transcriptions.create_session_job(session_name, MODEL_SIZE, overwrite=False)
+            self.logger.info("Auto-transcripcion encolada para la sesion '%s'.", session_name)
+        except RuntimeError as exc:
+            self.logger.warning("No se pudo auto-encolar la sesion '%s': %s", session_name, exc)
+        except FileNotFoundError as exc:
+            self.logger.warning("La sesion '%s' no pudo auto-transcribirse: %s", session_name, exc)
+        except Exception as exc:
+            self.logger.error("Fallo inesperado al auto-transcribir la sesion '%s': %s", session_name, exc)
+
     def _create_flask_app(self) -> Flask:
         app = Flask(__name__)
         app.config["JSON_AS_ASCII"] = False
@@ -560,10 +797,12 @@ class Application:
             return render_template(
                 "index.html",
                 audios=self._list_audio_files(),
+                sesiones=self._list_sessions(),
                 modelos=AVAILABLE_MODELS,
                 modelo_default=MODEL_SIZE,
                 estado_grabacion=self.recording_controller.get_status(),
                 intervalo_estado=STATUS_POLL_INTERVAL,
+                auto_transcribe_on_stop=AUTO_TRANSCRIBE_ON_STOP,
             )
 
         @app.post("/start-recording")
@@ -607,13 +846,48 @@ class Application:
                 return jsonify({"ok": True, "job_id": job.job_id, "mensaje": "Trabajo encolado."})
             except FileExistsError:
                 return jsonify({"ok": False, "mensaje": "Ya transcrito", "ya_transcrito": True}), 409
-            except FileNotFoundError as exc:
-                return jsonify({"ok": False, "mensaje": str(exc)}), 404
-            except ValueError as exc:
+            except RuntimeError as exc:
+                return jsonify({"ok": False, "mensaje": str(exc)}), 409
+            except (FileNotFoundError, ValueError) as exc:
                 return jsonify({"ok": False, "mensaje": str(exc)}), 400
             except Exception as exc:
                 self.logger.error("Error creando trabajo manual: %s", exc)
                 return jsonify({"ok": False, "mensaje": f"No se pudo encolar la transcripcion: {exc}"}), 500
+
+        @app.post("/transcribir-todos")
+        def transcribir_todos():
+            payload = request.get_json(silent=True) or request.form
+            model_name = str(payload.get("model_name", MODEL_SIZE)).strip().lower()
+            overwrite = str(payload.get("overwrite", "false")).lower() in {"1", "true", "si", "on"}
+            try:
+                summary = self.transcriptions.create_jobs_for_all(model_name, overwrite=overwrite)
+                return jsonify({
+                    "ok": True,
+                    "mensaje": f"Trabajos creados: {summary['nuevos_encolados']}.",
+                    **summary,
+                })
+            except Exception as exc:
+                self.logger.error("Error en transcribir-todos: %s", exc)
+                return jsonify({"ok": False, "mensaje": str(exc)}), 500
+
+        @app.post("/transcribir-sesion")
+        def transcribir_sesion():
+            payload = request.get_json(silent=True) or request.form
+            session_name = str(payload.get("session_name", "")).strip()
+            model_name = str(payload.get("model_name", MODEL_SIZE)).strip().lower()
+            overwrite = str(payload.get("overwrite", "false")).lower() in {"1", "true", "si", "on"}
+            if not session_name:
+                return jsonify({"ok": False, "mensaje": "Debes seleccionar una sesion."}), 400
+            try:
+                job = self.transcriptions.create_session_job(session_name, model_name, overwrite=overwrite)
+                return jsonify({"ok": True, "job_id": job.job_id, "mensaje": "Trabajo de sesion encolado."})
+            except RuntimeError as exc:
+                return jsonify({"ok": False, "mensaje": str(exc)}), 409
+            except (FileNotFoundError, ValueError) as exc:
+                return jsonify({"ok": False, "mensaje": str(exc)}), 400
+            except Exception as exc:
+                self.logger.error("Error creando trabajo de sesion: %s", exc)
+                return jsonify({"ok": False, "mensaje": str(exc)}), 500
 
         @app.get("/estado/<job_id>")
         def estado(job_id: str):
@@ -622,27 +896,95 @@ class Application:
                 return jsonify({"ok": False, "mensaje": "Trabajo no encontrado."}), 404
             return jsonify({"ok": True, "job": job.to_dict()})
 
+        @app.get("/descargar/<path:relative_path>")
+        def descargar(relative_path: str):
+            try:
+                file_path = self._safe_transcription_download_path(relative_path)
+                if not file_path.exists() or not file_path.is_file():
+                    return jsonify({"ok": False, "mensaje": "La transcripcion solicitada no existe."}), 404
+                return send_file(file_path, as_attachment=True, download_name=file_path.name)
+            except ValueError as exc:
+                return jsonify({"ok": False, "mensaje": str(exc)}), 400
+            except Exception as exc:
+                self.logger.error("Error descargando transcripcion '%s': %s", relative_path, exc)
+                return jsonify({"ok": False, "mensaje": "No se pudo descargar la transcripcion."}), 500
+
+        @app.post("/abrir-audios")
+        def abrir_audios():
+            return self._open_folder_endpoint(self.paths.audio_dir, "carpeta de audios")
+
+        @app.post("/abrir-transcripciones")
+        def abrir_transcripciones():
+            return self._open_folder_endpoint(self.paths.transcriptions_dir, "carpeta de transcripciones")
+
         return app
+
+    def _open_folder_endpoint(self, path: Path, label: str):
+        try:
+            if os.name != "nt":
+                return jsonify({"ok": False, "mensaje": f"Abrir {label} solo esta disponible en Windows."}), 400
+            os.startfile(str(path))
+            return jsonify({"ok": True, "mensaje": f"Abriendo {label}."})
+        except Exception as exc:
+            self.logger.error("No se pudo abrir %s: %s", label, exc)
+            return jsonify({"ok": False, "mensaje": f"No se pudo abrir {label}."}), 500
+
+    def _safe_transcription_download_path(self, relative_path: str) -> Path:
+        secure_relative = self._normalize_download_relative_path(relative_path)
+        file_path = (self.paths.transcriptions_dir / secure_relative).resolve()
+        self._validate_inside_directory(file_path, self.paths.transcriptions_dir, "Ruta de descarga no valida.")
+        return file_path
+
+    def _normalize_download_relative_path(self, value: str) -> Path:
+        relative = Path(value.replace("\\", "/"))
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+            raise ValueError("Ruta de descarga no valida.")
+        sanitized_parts = []
+        for part in relative.parts:
+            secure_part = secure_filename(part)
+            if not secure_part or secure_part != part:
+                raise ValueError("Ruta de descarga no valida.")
+            sanitized_parts.append(secure_part)
+        return Path(*sanitized_parts)
 
     def _list_audio_files(self):
         files = []
-        for path in self.paths.audio_dir.glob("*.wav"):
+        for path in self.paths.audio_dir.rglob("*.wav"):
             try:
                 stat = path.stat()
+                relative_path = path.relative_to(self.paths.audio_dir).as_posix()
+                relative_parts = path.relative_to(self.paths.audio_dir).parts
+                session_name = relative_parts[0] if len(relative_parts) > 1 else "sin_sesion"
+                transcription_path = self.transcriptions._build_transcription_path(relative_path)
                 files.append(
                     {
                         "filename": path.name,
+                        "relative_path": relative_path,
+                        "session_name": session_name,
                         "size": self._format_size(stat.st_size),
-                        "size_bytes": stat.st_size,
                         "date": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
                         "timestamp": stat.st_mtime,
-                        "transcribed": self.transcriptions._build_transcription_path(path.name).exists(),
+                        "transcribed": transcription_path.exists(),
+                        "download_path": transcription_path.relative_to(self.paths.transcriptions_dir).as_posix() if transcription_path.exists() else "",
                     }
                 )
             except OSError as exc:
                 self.logger.warning("No se pudo leer metadatos de '%s': %s", path, exc)
         files.sort(key=lambda item: item["timestamp"], reverse=True)
         return files
+
+    def _list_sessions(self):
+        sessions = []
+        for path in sorted(self.paths.audio_dir.iterdir(), key=lambda item: item.name, reverse=True):
+            if path.is_dir():
+                wav_count = len(list(path.glob("*.wav")))
+                sessions.append({"name": path.name, "wav_count": wav_count})
+        return sessions
+
+    @staticmethod
+    def _validate_inside_directory(path: Path, base_dir: Path, error_message: str) -> None:
+        if path != base_dir and base_dir not in path.parents:
+            raise ValueError(error_message)
 
     @staticmethod
     def _format_size(size_bytes: int) -> str:

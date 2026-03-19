@@ -6,9 +6,7 @@
     <title>Panel de grabacion y transcripcion</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
-        body {
-            background: #f4f6f9;
-        }
+        body { background: #f4f6f9; }
         .resultado-box {
             min-height: 260px;
             max-height: 420px;
@@ -20,22 +18,11 @@
             padding: 1rem;
             font-family: Consolas, monospace;
         }
-        .tabla-audios tbody tr {
-            cursor: pointer;
-        }
-        .tabla-audios tbody tr.table-active td {
-            border-color: rgba(13, 110, 253, 0.25);
-        }
-        .estado-grabacion {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.5rem;
-            font-weight: 600;
-        }
-        .circulo {
-            font-size: 1.1rem;
-            line-height: 1;
-        }
+        .tabla-audios tbody tr { cursor: pointer; }
+        .tabla-audios tbody tr.table-active td { border-color: rgba(13, 110, 253, 0.25); }
+        .estado-grabacion { display: inline-flex; align-items: center; gap: 0.5rem; font-weight: 600; }
+        .circulo { font-size: 1.1rem; line-height: 1; }
+        .ruta { font-family: Consolas, monospace; font-size: 0.85rem; }
     </style>
 </head>
 <body>
@@ -43,9 +30,13 @@
         <div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-center mb-4 gap-3">
             <div>
                 <h1 class="h3 mb-1">Panel de grabacion y transcripcion</h1>
-                <p class="text-muted mb-0">Controla la grabacion desde la web y lanza transcripciones manuales cuando lo necesites.</p>
+                <p class="text-muted mb-0">Sistema endurecido para uso repetido. {% if auto_transcribe_on_stop %}La sesion se transcribe automaticamente al detener la grabacion.{% else %}La auto-transcripcion al detener esta desactivada.{% endif %}</p>
             </div>
-            <button class="btn btn-outline-secondary" id="boton-recargar" type="button">Actualizar lista</button>
+            <div class="d-flex flex-wrap gap-2">
+                <button class="btn btn-outline-secondary" id="boton-recargar" type="button">Actualizar lista</button>
+                <button class="btn btn-outline-secondary" id="boton-abrir-audios" type="button">Abrir audios</button>
+                <button class="btn btn-outline-secondary" id="boton-abrir-transcripciones" type="button">Abrir transcripciones</button>
+            </div>
         </div>
 
         <div class="row g-4">
@@ -64,12 +55,14 @@
                             <button class="btn btn-outline-danger" id="boton-detener-grabacion" type="button">Detener grabacion</button>
                         </div>
                         <div class="mt-3 small text-muted" id="archivo-actual">Sin fragmento activo.</div>
+                        <div class="small text-muted" id="sesion-actual">Sin sesion activa.</div>
                     </div>
                 </div>
 
                 <div class="card shadow-sm">
-                    <div class="card-header">
+                    <div class="card-header d-flex justify-content-between align-items-center">
                         <strong>2. Lista de audios</strong>
+                        <span class="small text-muted">Ruta relativa dentro de <code>./audios</code></span>
                     </div>
                     <div class="card-body p-0">
                         <div class="table-responsive">
@@ -77,19 +70,25 @@
                                 <thead class="table-light">
                                     <tr>
                                         <th>Seleccionar</th>
+                                        <th>Sesion</th>
                                         <th>Archivo</th>
                                         <th>Tamano</th>
                                         <th>Fecha</th>
                                         <th>Estado</th>
+                                        <th>Descarga</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     {% for audio in audios %}
-                                    <tr data-filename="{{ audio.filename }}">
+                                    <tr data-filename="{{ audio.relative_path }}">
                                         <td class="text-center">
-                                            <input class="form-check-input selector-audio" type="radio" name="archivo" value="{{ audio.filename }}">
+                                            <input class="form-check-input selector-audio" type="radio" name="archivo" value="{{ audio.relative_path }}">
                                         </td>
-                                        <td>{{ audio.filename }}</td>
+                                        <td>{{ audio.session_name }}</td>
+                                        <td>
+                                            <div>{{ audio.filename }}</div>
+                                            <div class="ruta text-muted">{{ audio.relative_path }}</div>
+                                        </td>
                                         <td>{{ audio.size }}</td>
                                         <td>{{ audio.date }}</td>
                                         <td>
@@ -99,10 +98,17 @@
                                             <span class="badge text-bg-secondary">Pendiente</span>
                                             {% endif %}
                                         </td>
+                                        <td>
+                                            {% if audio.transcribed %}
+                                            <a class="btn btn-sm btn-outline-primary" href="/descargar/{{ audio.download_path }}">Descargar</a>
+                                            {% else %}
+                                            <span class="text-muted small">No disponible</span>
+                                            {% endif %}
+                                        </td>
                                     </tr>
                                     {% else %}
                                     <tr>
-                                        <td colspan="5" class="text-center text-muted py-4">No hay archivos WAV disponibles en la carpeta de audios.</td>
+                                        <td colspan="7" class="text-center text-muted py-4">No hay archivos WAV disponibles en la carpeta de audios.</td>
                                     </tr>
                                     {% endfor %}
                                 </tbody>
@@ -114,14 +120,20 @@
 
             <div class="col-lg-5">
                 <div class="card shadow-sm mb-4">
-                    <div class="card-header">
-                        <strong>3. Selector de modelo</strong>
-                    </div>
+                    <div class="card-header"><strong>3. Procesamiento</strong></div>
                     <div class="card-body">
                         <label for="modelo" class="form-label">Modelo Whisper</label>
                         <select class="form-select mb-3" id="modelo">
                             {% for modelo in modelos %}
                             <option value="{{ modelo }}" {% if modelo == modelo_default %}selected{% endif %}>{{ modelo }}</option>
+                            {% endfor %}
+                        </select>
+
+                        <label for="selector-sesion" class="form-label">Sesion</label>
+                        <select class="form-select mb-3" id="selector-sesion">
+                            <option value="">Selecciona una sesion</option>
+                            {% for sesion in sesiones %}
+                            <option value="{{ sesion.name }}">{{ sesion.name }} ({{ sesion.wav_count }} archivos)</option>
                             {% endfor %}
                         </select>
 
@@ -131,24 +143,27 @@
                         </div>
 
                         <div class="d-grid gap-2">
-                            <button class="btn btn-primary" id="boton-transcribir" type="button">Transcribir</button>
+                            <button class="btn btn-primary" id="boton-transcribir" type="button">Transcribir seleccionado</button>
+                            <button class="btn btn-outline-primary" id="boton-transcribir-todos" type="button">Transcribir todos</button>
+                            <button class="btn btn-outline-dark" id="boton-transcribir-sesion" type="button">Transcribir sesion</button>
                         </div>
                     </div>
                 </div>
 
                 <div class="card shadow-sm mb-4">
-                    <div class="card-header">
-                        <strong>4. Estado</strong>
-                    </div>
+                    <div class="card-header"><strong>4. Estado</strong></div>
                     <div class="card-body">
-                        <div id="estado" class="alert alert-secondary mb-0">Selecciona un audio, inicia la grabacion cuando la necesites y lanza una transcripcion manual.</div>
+                        <div id="estado" class="alert alert-secondary mb-0">Selecciona un audio o una sesion y ejecuta la accion que necesites.</div>
                     </div>
                 </div>
 
                 <div class="card shadow-sm">
                     <div class="card-header d-flex justify-content-between align-items-center">
                         <strong>5. Resultado</strong>
-                        <small class="text-muted" id="salida"></small>
+                        <div class="d-flex align-items-center gap-2">
+                            <small class="text-muted" id="salida"></small>
+                            <a class="btn btn-sm btn-outline-primary d-none" id="descarga-resultado" href="#">Descargar</a>
+                        </div>
                     </div>
                     <div class="card-body">
                         <div id="resultado" class="resultado-box">Aqui aparecera la transcripcion o el mensaje del trabajo seleccionado.</div>
@@ -163,32 +178,43 @@
         const estado = document.getElementById('estado');
         const resultado = document.getElementById('resultado');
         const salida = document.getElementById('salida');
+        const descargaResultado = document.getElementById('descarga-resultado');
         const botonTranscribir = document.getElementById('boton-transcribir');
+        const botonTranscribirTodos = document.getElementById('boton-transcribir-todos');
+        const botonTranscribirSesion = document.getElementById('boton-transcribir-sesion');
         const botonRecargar = document.getElementById('boton-recargar');
+        const botonAbrirAudios = document.getElementById('boton-abrir-audios');
+        const botonAbrirTranscripciones = document.getElementById('boton-abrir-transcripciones');
         const botonIniciarGrabacion = document.getElementById('boton-iniciar-grabacion');
         const botonDetenerGrabacion = document.getElementById('boton-detener-grabacion');
         const estadoGrabacionBadge = document.getElementById('estado-grabacion-badge');
         const archivoActual = document.getElementById('archivo-actual');
+        const sesionActual = document.getElementById('sesion-actual');
+        const selectorSesion = document.getElementById('selector-sesion');
         const intervaloEstado = {{ intervalo_estado|tojson }} * 1000;
         let timerEstadoTrabajo = null;
-        let timerEstadoGrabacion = null;
 
         function obtenerArchivoSeleccionado() {
             const seleccionado = document.querySelector('input[name="archivo"]:checked');
             return seleccionado ? seleccionado.value : '';
         }
 
+        function obtenerModelo() {
+            return document.getElementById('modelo').value;
+        }
+
+        function obtenerOverwrite() {
+            return document.getElementById('overwrite').checked;
+        }
+
         function marcarFilaSeleccionada() {
-            document.querySelectorAll('#tabla-audios tbody tr').forEach((fila) => {
-                fila.classList.remove('table-active');
-            });
+            document.querySelectorAll('#tabla-audios tbody tr').forEach((fila) => fila.classList.remove('table-active'));
             const seleccionado = document.querySelector('input[name="archivo"]:checked');
-            if (!seleccionado) {
-                return;
-            }
-            const fila = seleccionado.closest('tr');
-            if (fila) {
-                fila.classList.add('table-active');
+            if (seleccionado) {
+                const fila = seleccionado.closest('tr');
+                if (fila) {
+                    fila.classList.add('table-active');
+                }
             }
         }
 
@@ -197,32 +223,34 @@
             estado.textContent = texto;
         }
 
+        function actualizarEnlaceDescarga(ruta) {
+            if (ruta) {
+                descargaResultado.href = `/descargar/${ruta}`;
+                descargaResultado.classList.remove('d-none');
+            } else {
+                descargaResultado.href = '#';
+                descargaResultado.classList.add('d-none');
+            }
+        }
+
         function actualizarEstadoGrabacionUI(data) {
             const grabando = Boolean(data.recording);
             estadoGrabacionBadge.innerHTML = grabando
                 ? '<span class="circulo">🔴</span><span>Grabando</span>'
                 : '<span class="circulo">⚪</span><span>Detenido</span>';
-
             botonIniciarGrabacion.disabled = grabando;
             botonDetenerGrabacion.disabled = !grabando;
-
-            if (data.current_file) {
-                archivoActual.textContent = `Fragmento actual: ${data.current_file}`;
-            } else if (grabando) {
-                archivoActual.textContent = 'Grabacion activa. Preparando o cerrando fragmento actual.';
-            } else {
-                archivoActual.textContent = 'Sin fragmento activo.';
-            }
+            archivoActual.textContent = data.current_file ? `Fragmento actual: ${data.current_file}` : (grabando ? 'Grabacion activa. Preparando o cerrando fragmento actual.' : 'Sin fragmento activo.');
+            sesionActual.textContent = data.current_session ? `Sesion actual: ${data.current_session}` : 'Sin sesion activa.';
         }
 
         async function consultarEstadoGrabacion() {
             try {
                 const respuesta = await fetch('/status');
                 const data = await respuesta.json();
-                if (!data.ok) {
-                    return;
+                if (data.ok) {
+                    actualizarEstadoGrabacionUI(data);
                 }
-                actualizarEstadoGrabacionUI(data);
             } catch (error) {
                 console.error('No se pudo consultar el estado de grabacion:', error);
             }
@@ -243,11 +271,20 @@
             }
         }
 
+        async function abrirCarpeta(url) {
+            try {
+                const respuesta = await fetch(url, { method: 'POST' });
+                const data = await respuesta.json();
+                mostrarEstado(data.mensaje || 'Operacion completada.', data.ok ? 'info' : 'danger');
+            } catch (error) {
+                mostrarEstado(`No se pudo abrir la carpeta: ${error}`, 'danger');
+            }
+        }
+
         function iniciarPollingTrabajo(jobId) {
             if (timerEstadoTrabajo) {
                 clearInterval(timerEstadoTrabajo);
             }
-
             timerEstadoTrabajo = setInterval(async () => {
                 try {
                     const respuesta = await fetch(`/estado/${jobId}`);
@@ -257,22 +294,20 @@
                         clearInterval(timerEstadoTrabajo);
                         return;
                     }
-
                     const job = data.job;
                     resultado.textContent = job.resultado || job.mensaje || 'Sin contenido.';
                     salida.textContent = job.salida || '';
+                    actualizarEnlaceDescarga(job.salida || '');
 
                     if (job.estado === 'procesando' || job.estado === 'pendiente') {
                         mostrarEstado(job.mensaje || 'Procesando...', 'info');
                         return;
                     }
-
                     if (job.estado === 'completado') {
                         mostrarEstado(job.mensaje || 'Transcripcion completada.', 'success');
                         clearInterval(timerEstadoTrabajo);
                         return;
                     }
-
                     if (job.estado === 'error') {
                         mostrarEstado(job.mensaje || 'La transcripcion fallo.', 'danger');
                         clearInterval(timerEstadoTrabajo);
@@ -284,56 +319,93 @@
             }, 1500);
         }
 
+        async function enviarTranscripcion(url, body, mensajeProceso) {
+            try {
+                mostrarEstado(mensajeProceso, 'info');
+                resultado.textContent = mensajeProceso;
+                salida.textContent = '';
+                actualizarEnlaceDescarga('');
+                const respuesta = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+                const data = await respuesta.json();
+                return { respuesta, data };
+            } catch (error) {
+                mostrarEstado(`Error enviando la solicitud: ${error}`, 'danger');
+                return { respuesta: null, data: { ok: false, mensaje: String(error) } };
+            }
+        }
+
         botonTranscribir.addEventListener('click', async () => {
             const filename = obtenerArchivoSeleccionado();
-            const modelName = document.getElementById('modelo').value;
-            const overwrite = document.getElementById('overwrite').checked;
-
             if (!filename) {
                 mostrarEstado('Debes seleccionar un archivo.', 'warning');
                 return;
             }
-
             botonTranscribir.disabled = true;
-            mostrarEstado('Procesando...', 'info');
-            resultado.textContent = 'Procesando...';
-            salida.textContent = '';
+            let { respuesta, data } = await enviarTranscripcion('/transcribir', {
+                filename: filename,
+                model_name: obtenerModelo(),
+                overwrite: obtenerOverwrite()
+            }, 'Procesando archivo seleccionado...');
 
-            const enviar = async (sobrescribir) => {
-                const respuesta = await fetch('/transcribir', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
+            if (respuesta && respuesta.status === 409 && data.ya_transcrito) {
+                const confirmar = window.confirm('Ya transcrito. ¿Quieres sobrescribir la transcripcion existente?');
+                if (confirmar) {
+                    ({ respuesta, data } = await enviarTranscripcion('/transcribir', {
                         filename: filename,
-                        model_name: modelName,
-                        overwrite: sobrescribir
-                    })
-                });
-                return { respuesta, data: await respuesta.json() };
-            };
-
-            try {
-                let { respuesta, data } = await enviar(overwrite);
-                if (respuesta.status === 409 && data.ya_transcrito) {
-                    const confirmar = window.confirm('Ya transcrito. ¿Quieres sobrescribir la transcripcion existente?');
-                    if (confirmar) {
-                        ({ respuesta, data } = await enviar(true));
-                    }
+                        model_name: obtenerModelo(),
+                        overwrite: true
+                    }, 'Sobrescribiendo transcripcion...'));
                 }
-
-                if (!data.ok) {
-                    mostrarEstado(data.mensaje || 'No se pudo iniciar la transcripcion.', 'danger');
-                    resultado.textContent = data.mensaje || 'Sin resultado.';
-                    return;
-                }
-
-                iniciarPollingTrabajo(data.job_id);
-            } catch (error) {
-                mostrarEstado(`Error enviando la solicitud: ${error}`, 'danger');
-                resultado.textContent = 'No se pudo iniciar la transcripcion.';
-            } finally {
-                botonTranscribir.disabled = false;
             }
+
+            if (!data.ok) {
+                mostrarEstado(data.mensaje || 'No se pudo iniciar la transcripcion.', 'danger');
+                resultado.textContent = data.mensaje || 'Sin resultado.';
+            } else {
+                iniciarPollingTrabajo(data.job_id);
+            }
+            botonTranscribir.disabled = false;
+        });
+
+        botonTranscribirTodos.addEventListener('click', async () => {
+            botonTranscribirTodos.disabled = true;
+            const { data } = await enviarTranscripcion('/transcribir-todos', {
+                model_name: obtenerModelo(),
+                overwrite: obtenerOverwrite()
+            }, 'Encolando transcripciones pendientes...');
+            if (data.ok) {
+                mostrarEstado(data.mensaje, 'success');
+                resultado.textContent = `Total archivos: ${data.total_archivos}\nYa transcritos: ${data.ya_transcritos}\nNuevos encolados: ${data.nuevos_encolados}`;
+            } else {
+                mostrarEstado(data.mensaje || 'No se pudieron encolar los trabajos.', 'danger');
+                resultado.textContent = data.mensaje || 'Sin resultado.';
+            }
+            botonTranscribirTodos.disabled = false;
+        });
+
+        botonTranscribirSesion.addEventListener('click', async () => {
+            const sessionName = selectorSesion.value;
+            if (!sessionName) {
+                mostrarEstado('Debes seleccionar una sesion.', 'warning');
+                return;
+            }
+            botonTranscribirSesion.disabled = true;
+            const { data } = await enviarTranscripcion('/transcribir-sesion', {
+                session_name: sessionName,
+                model_name: obtenerModelo(),
+                overwrite: obtenerOverwrite()
+            }, 'Procesando sesion completa...');
+            if (!data.ok) {
+                mostrarEstado(data.mensaje || 'No se pudo iniciar la transcripcion de sesion.', 'danger');
+                resultado.textContent = data.mensaje || 'Sin resultado.';
+            } else {
+                iniciarPollingTrabajo(data.job_id);
+            }
+            botonTranscribirSesion.disabled = false;
         });
 
         botonIniciarGrabacion.addEventListener('click', async () => {
@@ -344,10 +416,18 @@
             await enviarControlGrabacion('/stop-recording', 'La grabacion se detendra al cerrar el fragmento actual.');
         });
 
+        botonAbrirAudios.addEventListener('click', async () => {
+            await abrirCarpeta('/abrir-audios');
+        });
+
+        botonAbrirTranscripciones.addEventListener('click', async () => {
+            await abrirCarpeta('/abrir-transcripciones');
+        });
+
         tabla.addEventListener('change', marcarFilaSeleccionada);
         tabla.addEventListener('click', (event) => {
             const fila = event.target.closest('tr[data-filename]');
-            if (!fila) {
+            if (!fila || event.target.closest('a')) {
                 return;
             }
             const radio = fila.querySelector('input[type="radio"]');
@@ -357,12 +437,10 @@
             }
         });
 
-        botonRecargar.addEventListener('click', () => {
-            window.location.reload();
-        });
+        botonRecargar.addEventListener('click', () => window.location.reload());
 
         consultarEstadoGrabacion();
-        timerEstadoGrabacion = setInterval(consultarEstadoGrabacion, intervaloEstado);
+        setInterval(consultarEstadoGrabacion, intervaloEstado);
     </script>
 </body>
 </html>
